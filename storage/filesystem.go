@@ -17,10 +17,31 @@ import (
 
 const pendingPrefix = ".pending-"
 
+// basesFile is the file in a Filesystem's root that names its bases, one
+// absolute directory a line (blank lines and lines starting with # are
+// skipped).
+const basesFile = "BASES"
+
+// maxBases bounds how many bases one Filesystem reads through, its bases'
+// own bases included.
+const maxBases = 16
+
 // Filesystem stores one file per blob in a private, trusted directory tree.
 // The filesystem must support atomic hard-link creation without replacement.
 // The zero value is not usable; construct with NewFilesystem.
-type Filesystem struct{ root string }
+//
+// A root may name bases: the roots of other Filesystems, which this one
+// reads a blob from when it does not hold the blob itself. That is how a
+// store started from a saved copy of another reads the copy's blobs where
+// they are, instead of linking each one into its own tree first (hundreds
+// of thousands of links, minutes on some filesystems). A base is only ever
+// read: every write, removal, walk and sweep is of this root alone, so a
+// blob a base holds is never reclaimed through this store, and whoever
+// names a base keeps it in place for as long as this root is used.
+type Filesystem struct {
+	root  string
+	bases []string
+}
 
 var (
 	_ Store     = (*Filesystem)(nil)
@@ -32,6 +53,15 @@ var (
 // NewFilesystem creates root if necessary. Relative roots are resolved now.
 // Callers must prevent external modifications and symlinks within this tree.
 func NewFilesystem(root string) (*Filesystem, error) {
+	return NewFilesystemWithBases(root)
+}
+
+// NewFilesystemWithBases opens a Filesystem rooted at root (where every write,
+// walk and removal happens) that also reads through any directories listed in
+// extraBases (and transitively each base's own BASES file) in addition to
+// root/BASES. This lets a shared profile-wide blob pool act as the write root
+// while transparently reading legacy per-lab blob directories.
+func NewFilesystemWithBases(root string, extraBases ...string) (*Filesystem, error) {
 	if root == "" {
 		return nil, errors.New("storage: empty root")
 	}
@@ -42,7 +72,89 @@ func NewFilesystem(root string) (*Filesystem, error) {
 	if err := os.MkdirAll(abs, 0700); err != nil {
 		return nil, err
 	}
-	return &Filesystem{root: abs}, nil
+	seen := map[string]bool{abs: true}
+	bases, err := readBases(abs, seen)
+	if err != nil {
+		return nil, err
+	}
+	for _, extra := range extraBases {
+		base := strings.TrimSpace(extra)
+		if base == "" {
+			continue
+		}
+		if !filepath.IsAbs(base) {
+			return nil, fmt.Errorf("storage: base %q of %s is not an absolute path", base, abs)
+		}
+		base = filepath.Clean(base)
+		if seen[base] {
+			continue
+		}
+		info, err := os.Stat(base)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("storage: base %s of %s is not a readable directory", base, abs)
+		}
+		seen[base] = true
+		bases = append(bases, base)
+		more, err := readBases(base, seen)
+		if err != nil {
+			return nil, err
+		}
+		bases = append(bases, more...)
+		if len(bases) > maxBases {
+			return nil, fmt.Errorf("storage: %s reads through more than %d bases", abs, maxBases)
+		}
+	}
+	return &Filesystem{root: abs, bases: bases}, nil
+}
+
+// Root returns the absolute directory where this Filesystem writes blobs.
+func (s *Filesystem) Root() string {
+	if s == nil {
+		return ""
+	}
+	return s.root
+}
+
+// readBases returns the bases root names in its bases file, each followed
+// by its own, in the order a blob is looked for in them. seen holds the
+// roots already taken, so a root named twice, or a loop, is read once.
+func readBases(root string, seen map[string]bool) ([]string, error) {
+	raw, err := os.ReadFile(filepath.Join(root, basesFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		base := strings.TrimSpace(line)
+		if base == "" || strings.HasPrefix(base, "#") {
+			continue
+		}
+		if !filepath.IsAbs(base) {
+			return nil, fmt.Errorf("storage: base %q of %s is not an absolute path", base, root)
+		}
+		base = filepath.Clean(base)
+		if seen[base] {
+			continue
+		}
+		info, err := os.Stat(base)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("storage: base %s of %s is not a readable directory", base, root)
+		}
+		seen[base] = true
+		out = append(out, base)
+		more, err := readBases(base, seen)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, more...)
+		if len(out) > maxBases {
+			return nil, fmt.Errorf("storage: %s reads through more than %d bases", root, maxBases)
+		}
+	}
+	return out, nil
 }
 
 func (s *Filesystem) blobPath(key string) (string, error) {
@@ -53,6 +165,26 @@ func (s *Filesystem) blobPath(key string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(s.root, key[:2], key), nil
+}
+
+// readPath is where key is read from: this root when it holds the blob, or
+// else the first base that does. A key nothing holds is answered with this
+// root's path, where the caller finds it missing.
+func (s *Filesystem) readPath(key string) (string, error) {
+	own, err := s.blobPath(key)
+	if err != nil || len(s.bases) == 0 {
+		return own, err
+	}
+	if _, err := os.Lstat(own); err == nil {
+		return own, nil
+	}
+	for _, base := range s.bases {
+		path := filepath.Join(base, key[:2], key)
+		if _, err := os.Lstat(path); err == nil {
+			return path, nil
+		}
+	}
+	return own, nil
 }
 
 // Put writes, syncs and closes a temporary file, publishes a hard link, then syncs
@@ -146,7 +278,7 @@ func (s *Filesystem) Open(ctx context.Context, key string) (reader io.ReadCloser
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path, err := s.blobPath(key)
+	path, err := s.readPath(key)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +305,7 @@ func (s *Filesystem) Exists(ctx context.Context, key string) (exists bool, resul
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	path, err := s.blobPath(key)
+	path, err := s.readPath(key)
 	if err != nil {
 		return false, err
 	}
@@ -204,7 +336,7 @@ func (s *Filesystem) Stat(ctx context.Context, key string) (info Info, result er
 	if err := ctx.Err(); err != nil {
 		return Info{}, err
 	}
-	path, err := s.blobPath(key)
+	path, err := s.readPath(key)
 	if err != nil {
 		return Info{}, err
 	}
@@ -226,7 +358,7 @@ func (s *Filesystem) OpenSeekable(ctx context.Context, key string) (file File, r
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path, err := s.blobPath(key)
+	path, err := s.readPath(key)
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func newTestStore(t *testing.T) (*Filesystem, string) {
@@ -222,4 +223,145 @@ func TestRootAndFilesystemErrors(t *testing.T) {
 		t.Fatal("nil source accepted")
 	}
 	assertNoPending(t, root)
+}
+
+// A store reads a blob it does not hold from its bases, a base's own bases
+// included, and writes, walks and removes only its own.
+func TestAStoreReadsThroughItsBasesAndWritesOnlyItsOwn(t *testing.T) {
+	ctx := context.Background()
+	oldest, oldestRoot := newTestStore(t)
+	base, baseRoot := newTestStore(t)
+	keyOld := strings.Repeat("a", 64)
+	keyBase := strings.Repeat("b", 64)
+	keyOwn := strings.Repeat("c", 64)
+	if err := oldest.Put(ctx, keyOld, strings.NewReader("oldest")); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Put(ctx, keyBase, strings.NewReader("base")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseRoot, basesFile), []byte(oldestRoot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "blobs")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, basesFile), []byte("# where this store began\n"+baseRoot+"\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewFilesystem(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, keyOwn, strings.NewReader("own")); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{keyOld: "oldest", keyBase: "base", keyOwn: "own"} {
+		if got := string(readBlob(t, s, key)); got != want {
+			t.Fatalf("read %s = %q, want %q", key[:4], got, want)
+		}
+		if ok, err := s.Exists(ctx, key); err != nil || !ok {
+			t.Fatalf("exists %s = %v, %v", key[:4], ok, err)
+		}
+		if info, err := s.Stat(ctx, key); err != nil || info.Size != int64(len(want)) {
+			t.Fatalf("stat %s = %+v, %v", key[:4], info, err)
+		}
+		f, err := s.OpenSeekable(ctx, key)
+		if err != nil {
+			t.Fatalf("open seekable %s: %v", key[:4], err)
+		}
+		_ = f.Close()
+	}
+	if _, err := s.Open(ctx, strings.Repeat("d", 64)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a key nothing holds: %v, want not found", err)
+	}
+	// Only its own blob is walked, and only its own can be removed.
+	var walked []string
+	if err := s.Walk(ctx, func(key string, _ Info) error { walked = append(walked, key); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(walked) != 1 || walked[0] != keyOwn {
+		t.Fatalf("walked %v, want only its own blob", walked)
+	}
+	if removed, err := s.Remove(ctx, keyBase, time.Now().Add(time.Hour)); err != nil || removed {
+		t.Fatalf("removing a base's blob = %v, %v; want nothing removed", removed, err)
+	}
+	if got := string(readBlob(t, base, keyBase)); got != "base" {
+		t.Fatalf("the base's blob after the remove = %q", got)
+	}
+	// A blob put here that a base also holds is this store's own from then on.
+	if err := s.Put(ctx, keyBase, strings.NewReader("base")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, keyBase[:2], keyBase)); err != nil {
+		t.Fatalf("a put of a base's blob wrote nothing here: %v", err)
+	}
+}
+
+// A base that is not there, or not an absolute path, refuses the store
+// rather than leaving it to find blobs missing later.
+func TestAStoreWhoseBaseIsMissingIsRefused(t *testing.T) {
+	for _, line := range []string{filepath.Join(t.TempDir(), "gone"), "relative/blobs"} {
+		root := filepath.Join(t.TempDir(), "blobs")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, basesFile), []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewFilesystem(root); err == nil {
+			t.Fatalf("a store with base %q opened", line)
+		}
+	}
+}
+
+func TestNewFilesystemWithBasesReadsLegacyAndWritesToPool(t *testing.T) {
+	ctx := context.Background()
+	snapBlobs, snapRoot := newTestStore(t)
+	legacyBlobs, legacyRoot := newTestStore(t)
+	keySnap := strings.Repeat("1", 64)
+	keyLegacy := strings.Repeat("2", 64)
+	keyPool := strings.Repeat("3", 64)
+	if err := snapBlobs.Put(ctx, keySnap, strings.NewReader("from-snap")); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyBlobs.Put(ctx, keyLegacy, strings.NewReader("from-legacy")); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy dir itself has a BASES pointer to snapRoot.
+	if err := os.WriteFile(filepath.Join(legacyRoot, basesFile), []byte(snapRoot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poolRoot := filepath.Join(t.TempDir(), "pool")
+	fs, err := NewFilesystemWithBases(poolRoot, legacyRoot)
+	if err != nil {
+		t.Fatalf("NewFilesystemWithBases: %v", err)
+	}
+	if fs.Root() != poolRoot {
+		t.Fatalf("Root() = %q, want %q", fs.Root(), poolRoot)
+	}
+	if err := fs.Put(ctx, keyPool, strings.NewReader("in-pool")); err != nil {
+		t.Fatal(err)
+	}
+	// Reads find pool, direct legacy base, and transitive snap base.
+	for k, want := range map[string]string{keyPool: "in-pool", keyLegacy: "from-legacy", keySnap: "from-snap"} {
+		if got := string(readBlob(t, fs, k)); got != want {
+			t.Fatalf("read %s = %q, want %q", k[:4], got, want)
+		}
+	}
+	// New blob landed in poolRoot, not legacyRoot.
+	if _, err := os.Stat(filepath.Join(poolRoot, keyPool[:2], keyPool)); err != nil {
+		t.Fatalf("new blob missing from pool: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacyRoot, keyPool[:2], keyPool)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("new blob unexpectedly written to legacy base: %v", err)
+	}
+	// Relative or missing extra base is rejected.
+	if _, err := NewFilesystemWithBases(poolRoot, "relative/dir"); err == nil {
+		t.Fatal("accepted relative extra base")
+	}
+	if _, err := NewFilesystemWithBases(poolRoot, filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("accepted missing extra base")
+	}
 }

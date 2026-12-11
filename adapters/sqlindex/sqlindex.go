@@ -59,6 +59,9 @@ var (
 	// ErrRowLimit reports a result over the row limit. Results are never truncated
 	// silently: narrow the query or raise the limit.
 	ErrRowLimit = errors.New("sqlindex: row limit exceeded")
+	// ErrBaseMissing reports that a read-only base database listed in <Path>.bases
+	// or Options.Bases is missing or unreadable. Rebuild the index from journals.
+	ErrBaseMissing = errors.New("sqlindex: base index missing or unreadable")
 )
 
 // Services are the layers indexed. Objects is needed only for MaterializeTable.
@@ -70,10 +73,14 @@ type Services struct {
 	Assertions *assertions.Service
 }
 
-// Options configures an index. Path is the database file. MaxRows and Timeout bound
-// each Query, defaulting to 10,000 rows and 30 seconds.
+// Options configures an index. Path is the database file. Bases optionally
+// names immutable read-only base databases (newest-first) in addition to any
+// paths listed in <Path>.bases; queries project main over the bases without
+// copying base rows, and Sync writes only changes after the bases' positions.
+// MaxRows and Timeout bound each Query, defaulting to 10,000 rows and 30 seconds.
 type Options struct {
 	Path     string
+	Bases    []string
 	Services Services
 	MaxRows  int
 	Timeout  time.Duration
@@ -83,6 +90,7 @@ type Options struct {
 // queries run on a separate read-only connection, so they may run at any time.
 type Index struct {
 	options Options
+	bases   []string
 	write   *sql.DB
 	read    *sql.DB
 	mu      sync.Mutex
@@ -102,20 +110,49 @@ func Open(options Options) (*Index, error) {
 	if err := os.MkdirAll(filepath.Dir(options.Path), 0o755); err != nil {
 		return nil, err
 	}
-	write, err := sql.Open("sqlite", dsn(options.Path, "rwc", "journal_mode(WAL)", "busy_timeout(10000)"))
+	bases, err := resolveBases(options.Path, options.Bases)
 	if err != nil {
 		return nil, err
 	}
-	write.SetMaxOpenConns(1)
-	index := &Index{options: options, write: write}
-	if err := index.migrate(); err != nil {
-		return nil, errors.Join(err, write.Close())
-	}
-	index.read, err = sql.Open("sqlite", dsn(options.Path, "ro", "query_only(1)", "busy_timeout(10000)"))
-	if err != nil {
-		return nil, errors.Join(err, write.Close())
+	index := &Index{options: options, bases: bases}
+	if err := index.openConns(); err != nil {
+		return nil, err
 	}
 	return index, nil
+}
+
+func (x *Index) openConns() error {
+	write, err := openDB(dsn(x.options.Path, "rwc", "journal_mode(WAL)", "busy_timeout(10000)"), x.bases, false)
+	if err != nil {
+		return err
+	}
+	write.SetMaxOpenConns(1)
+	x.write = write
+	if err := x.migrate(); err != nil {
+		_ = write.Close()
+		x.write = nil
+		return err
+	}
+	if err := x.validateBaseSchemas(); err != nil {
+		_ = write.Close()
+		x.write = nil
+		return err
+	}
+	var readDSN string
+	if len(x.bases) == 0 {
+		readDSN = dsn(x.options.Path, "ro", "query_only(1)", "busy_timeout(10000)")
+	} else {
+		// attachConnector creates TEMP VIEWs before enabling PRAGMA query_only = 1.
+		readDSN = dsn(x.options.Path, "ro", "busy_timeout(10000)")
+	}
+	read, err := openDB(readDSN, x.bases, true)
+	if err != nil {
+		_ = write.Close()
+		x.write = nil
+		return err
+	}
+	x.read = read
+	return nil
 }
 
 func dsn(path, mode string, pragmas ...string) string {
@@ -123,7 +160,7 @@ func dsn(path, mode string, pragmas ...string) string {
 	for _, pragma := range pragmas {
 		query.Add("_pragma", pragma)
 	}
-	return (&url.URL{Scheme: "file", Opaque: filepath.ToSlash(path), RawQuery: query.Encode()}).String()
+	return fileURI(path, query)
 }
 
 func (x *Index) migrate() error {
@@ -144,11 +181,15 @@ func (x *Index) migrate() error {
 	return fmt.Errorf("%w: found %d, want %d", ErrSchemaVersion, version, SchemaVersion)
 }
 
-// Close closes both connections.
+// Close closes both connections, checkpointing and truncating the WAL so the
+// main database file is self-contained if attached read-only as a snapshot base.
 func (x *Index) Close() error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return errors.Join(x.read.Close(), x.write.Close())
+	readErr := x.read.Close()
+	_, _ = x.write.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	writeErr := x.write.Close()
+	return errors.Join(readErr, writeErr)
 }
 
 // Positions returns each journal's last indexed sequence.
@@ -202,9 +243,8 @@ func (x *Index) Sync(ctx context.Context) error {
 }
 
 func (x *Index) syncJournal(ctx context.Context, s source) error {
-	var position uint64
-	err := x.write.QueryRowContext(ctx, "SELECT sequence FROM positions WHERE journal = ?", s.journal).Scan(&position)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	position, err := x.journalPosition(ctx, s.journal)
+	if err != nil {
 		return err
 	}
 	for {
@@ -291,11 +331,24 @@ func (x *Index) Follow(ctx context.Context, report func(error)) (stop func()) {
 }
 
 // Rebuild discards everything and syncs from sequence zero, the recovery path for any
-// doubt about the index. Tables materialized on demand must be requested again.
+// doubt about the index. Attached bases (and any <Path>.bases file) are cleared so
+// the rebuilt index is standalone. Tables materialized on demand must be requested again.
 func (x *Index) Rebuild(ctx context.Context) error {
 	x.mu.Lock()
 	for _, table := range indexedTables {
 		if _, err := x.write.ExecContext(ctx, "DELETE FROM "+table); err != nil {
+			x.mu.Unlock()
+			return err
+		}
+	}
+	if len(x.bases) > 0 {
+		_ = x.read.Close()
+		_, _ = x.write.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		_ = x.write.Close()
+		_ = os.Remove(x.options.Path + BasesSuffix)
+		x.bases = nil
+		x.options.Bases = nil
+		if err := x.openConns(); err != nil {
 			x.mu.Unlock()
 			return err
 		}
@@ -375,6 +428,15 @@ func (x *Index) applyArtifact(ctx context.Context, tx *sql.Tx, change provenance
 		return err
 	}
 	id := artifacts.ID(change.ID)
+	if len(x.bases) > 0 {
+		exists, err := x.artifactInBase(ctx, tx, string(id))
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+	}
 	page, err := store.Search(ctx, artifacts.CatalogQuery{ID: id, IncludeInternal: true, Limit: 1})
 	if err != nil {
 		return err
@@ -491,8 +553,16 @@ func (x *Index) applyAssertion(ctx context.Context, tx *sql.Tx, change provenanc
 			change.ID, kind.Name, kind.Version, boolean(kind.Keyed), writers, shape, change.Sequence)
 		return err
 	case assertions.ChangeRetraction:
-		_, err := tx.ExecContext(ctx, `UPDATE assertions SET current = 0, retracted = 1, ended_at = ? WHERE id = ?`, change.Sequence, change.ID)
-		return err
+		res, err := tx.ExecContext(ctx, `UPDATE assertions SET current = 0, retracted = 1, ended_at = ? WHERE id = ?`, change.Sequence, change.ID)
+		if err != nil {
+			return err
+		}
+		if len(x.bases) > 0 {
+			if n, _ := res.RowsAffected(); n == 0 {
+				return x.retractBaseAssertion(ctx, tx, change.ID, change.Sequence)
+			}
+		}
+		return nil
 	}
 	// State comes from replaying events, not from the service's present answer, so a
 	// reader at an old position sees that position's truth.
@@ -506,8 +576,16 @@ func (x *Index) applyAssertion(ctx context.Context, tx *sql.Tx, change provenanc
 		return err
 	}
 	if a.Replaces != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE assertions SET current = 0, ended_at = ?, ended_by = ? WHERE id = ?`, a.Sequence, id, string(a.Replaces)); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE assertions SET current = 0, ended_at = ?, ended_by = ? WHERE id = ?`, a.Sequence, id, string(a.Replaces))
+		if err != nil {
 			return err
+		}
+		if len(x.bases) > 0 {
+			if n, _ := res.RowsAffected(); n == 0 {
+				if err := x.endBaseAssertion(ctx, tx, string(a.Replaces), a.Sequence, id); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if err := insertRef(ctx, tx, "assertion", id, "subject", 0, a.Subject); err != nil {

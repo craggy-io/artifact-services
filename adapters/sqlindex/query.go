@@ -184,6 +184,9 @@ const SnapshotFile = "index.sqlite"
 func (x *Index) Export(ctx context.Context, path string) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	if len(x.bases) > 0 {
+		return x.exportMerged(ctx, path)
+	}
 	_, err := x.write.ExecContext(ctx, "VACUUM INTO ?", path)
 	return err
 }
