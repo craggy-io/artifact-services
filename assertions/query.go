@@ -107,52 +107,8 @@ func (s *Service) History(ctx context.Context, id ID) (chain []Assertion, result
 	return chain, nil
 }
 
-// intersect merges ascending lists to those present in all of them.
-func intersect(lists [][]uint64) []uint64 {
-	if len(lists) == 0 {
-		return nil
-	}
-	result := lists[0]
-	for _, list := range lists[1:] {
-		merged := make([]uint64, 0, min(len(result), len(list)))
-		i, j := 0, 0
-		for i < len(result) && j < len(list) {
-			switch {
-			case result[i] < list[j]:
-				i++
-			case result[i] > list[j]:
-				j++
-			default:
-				merged = append(merged, result[i])
-				i++
-				j++
-			}
-		}
-		result = merged
-	}
-	return result
-}
-
-// unite merges two ascending lists without duplicates.
-func unite(a, b []uint64) []uint64 {
-	merged := make([]uint64, 0, len(a)+len(b))
-	i, j := 0, 0
-	for i < len(a) || j < len(b) {
-		switch {
-		case j == len(b) || i < len(a) && a[i] < b[j]:
-			merged = append(merged, a[i])
-			i++
-		case i == len(a) || b[j] < a[i]:
-			merged = append(merged, b[j])
-			j++
-		default:
-			merged = append(merged, a[i])
-			i++
-			j++
-		}
-	}
-	return merged
-}
+func intersect(lists [][]uint64) []uint64 { return journal.Intersect(lists) }
+func unite(a, b []uint64) []uint64        { return journal.Unite(a, b) }
 
 // contentOf returns the content digest assertions on an occurrence should also match.
 func (s *Service) contentOf(ctx context.Context, subject provenance.Ref) (string, error) {

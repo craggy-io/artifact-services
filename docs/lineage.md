@@ -65,6 +65,7 @@ transaction, so exactly one of two racing writers wins wherever they run. See
 - `New(artifactStore artifacts.Store, options Options) (*Service, error)`
 - `(*Service).Close() error`
 - `Record(ctx context.Context, record Record) (ID, error)`
+- `RecordBatch(ctx context.Context, records []Record) ([]ID, error)`
 - `Get(ctx context.Context, id ID) (Record, error)`
 - `List(ctx context.Context, query Query) (Page, error)`
 - `Traverse(ctx context.Context, query TraversalQuery) (TraversalPage, error)`
@@ -125,12 +126,22 @@ resolved before recording evidence. See the [walkthrough](walkthrough.md).
 ### Direct queries and snapshots
 
 Query supports Kind (`activity`, `relationship`, `revision`), ActivityKind,
-RelationshipKind, Ref, Role, DependencyRole, establishing Activity, IncludeInternal,
-Limit, and Cursor. Roles are `input`, `output`, `from`, `to`, `snapshot`, and `parent`.
-A role requires Ref; incompatible filters are rejected. Empty role matches all
-reference positions. DependencyRole selects `value`, `predicate`, or `control`
-evidence. Producer/consumer lookup uses output/input rather than separate APIs.
-Results are sorted by record ID. Returned records and pages are independent copies.
+RelationshipKind, Ref, Role, DependencyRole, establishing Activity, History,
+Metadata, After, AsOf, Order (`id` or `sequence`), IncludeInternal, Limit, and
+Cursor. Roles are `input`, `output`, `from`, `to`, `snapshot`, and `parent`. A role
+requires Ref; incompatible filters are rejected. Empty role matches all reference
+positions. Ref queries answer from resident reference postings rather than scanning
+the journal. DependencyRole selects `value`, `predicate`, or `control` evidence.
+Producer/consumer lookup uses output/input rather than separate APIs. After and AsOf
+window commit positions (`After < Sequence <= AsOf`). Results are sorted by record ID
+by default (`OrderID`) or in commit-sequence order (`OrderSequence`). Returned records
+and pages are independent copies.
+
+`RecordBatch` validates and commits multiple records (such as an establishing
+`Activity` together with its `Relationship` edges) in order; later items in a batch
+may reference an `Activity` or parent `Revision` earlier in the same batch, and on
+the local backend all non-reused records flush in a single sync with nothing committed
+if any item fails validation, conflicts, or exceeds capacity.
 
 Limit defaults to 100 and caps at 1,000. Opaque cursors bind normalized filters,
 bounds and a fixed immutable result snapshot; later appends do not enter subsequent
@@ -166,11 +177,15 @@ IncludeInternal merely to access support data.
 ### Traversal, filtering and failure outcomes
 
 Traverse uses breadth-first search over explicit relationships, revision parents,
-and mapping edges for detailed queries. Kinds defaults to derived-from; revision-of
-is explicit. Direction is outgoing (default), incoming, or both. Outgoing follows
-derived output to source or child revision to parents. Exact qualified references
-are expanded once, and edges are emitted once in deterministic kind/identity order;
-generic relationship cycles therefore terminate without merging histories.
+and mapping edges for detailed queries, expanding resident endpoint postings lazily
+along the frontier. Kinds defaults to derived-from; revision-of is explicit.
+Direction is outgoing (default), incoming, or both. Outgoing follows derived output
+to source or child revision to parents. Optional Metadata (exact scalar equality on
+an edge or its establishing activity, without requiring `IndexedMetadata`), After,
+and AsOf scope traversal to a run or commit window. Exact qualified references
+(normalizing omitted and explicit `GrammarVersion`) are expanded once, and edges are
+emitted once in deterministic kind/identity order; generic relationship cycles
+therefore terminate without merging histories.
 
 Defaults/hard maxima: depth 4/32, nodes 1,000/10,000, results 2,000/20,000. Root counts
 as a node. Page collections each remain <= Limit. Shared traversal budgets persist

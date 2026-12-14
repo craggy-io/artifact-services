@@ -137,10 +137,19 @@ type Options struct {
 	Journal backend.Opener
 }
 
+const (
+	// OrderID sorts List results lexicographically by Record.ID (the default).
+	OrderID = "id"
+	// OrderSequence sorts List results in ascending commit Sequence order.
+	OrderSequence = "sequence"
+)
+
 // Query predicates are ANDed. Role requires Ref. An empty role matches any
 // reference position, including mapping endpoints; DependencyRole filters evidence.
 // Metadata is exact scalar equality over keys in Options.IndexedMetadata, and with
-// History it is an index hit rather than a journal scan.
+// History or Ref it is an index hit rather than a journal scan. After and AsOf
+// window commit sequences (After < Sequence <= AsOf). Order selects "id" (default)
+// or "sequence".
 type Query struct {
 	Kind             string                     `json:"kind,omitempty"`
 	ActivityKind     string                     `json:"activity_kind,omitempty"`
@@ -151,6 +160,9 @@ type Query struct {
 	Activity         ID                         `json:"activity,omitempty"`
 	History          string                     `json:"history,omitempty"`
 	Metadata         map[string]json.RawMessage `json:"metadata,omitempty"`
+	After            uint64                     `json:"after,omitempty"`
+	AsOf             uint64                     `json:"as_of,omitempty"`
+	Order            string                     `json:"order,omitempty"`
 	IncludeInternal  bool                       `json:"include_internal,omitempty"`
 	Limit            int                        `json:"limit,omitempty"`
 	Cursor           string                     `json:"-"`
@@ -160,16 +172,19 @@ type Page struct {
 	NextCursor string
 }
 type TraversalQuery struct {
-	Root            provenance.Ref `json:"root"`
-	Kinds           []string       `json:"kinds,omitempty"`
-	Direction       string         `json:"direction,omitempty"`
-	DependencyRole  string         `json:"dependency_role,omitempty"`
-	MaxDepth        int            `json:"max_depth,omitempty"`
-	MaxNodes        int            `json:"max_nodes,omitempty"`
-	MaxResults      int            `json:"max_results,omitempty"`
-	Limit           int            `json:"limit,omitempty"`
-	IncludeInternal bool           `json:"include_internal,omitempty"`
-	Cursor          string         `json:"-"`
+	Root            provenance.Ref             `json:"root"`
+	Kinds           []string                   `json:"kinds,omitempty"`
+	Direction       string                     `json:"direction,omitempty"`
+	DependencyRole  string                     `json:"dependency_role,omitempty"`
+	Metadata        map[string]json.RawMessage `json:"metadata,omitempty"`
+	After           uint64                     `json:"after,omitempty"`
+	AsOf            uint64                     `json:"as_of,omitempty"`
+	MaxDepth        int                        `json:"max_depth,omitempty"`
+	MaxNodes        int                        `json:"max_nodes,omitempty"`
+	MaxResults      int                        `json:"max_results,omitempty"`
+	Limit           int                        `json:"limit,omitempty"`
+	IncludeInternal bool                       `json:"include_internal,omitempty"`
+	Cursor          string                     `json:"-"`
 }
 type Node struct {
 	Ref   provenance.Ref

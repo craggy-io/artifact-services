@@ -612,6 +612,8 @@ cas var ErrCapability
 cas var ErrIntegrity
 cas var ErrInvalidID
 cas var ErrLimit
+lineage const OrderID
+lineage const OrderSequence
 lineage func (e *HeadConflictError) Error() string
 lineage func (e *HeadConflictError) Is(target error) bool
 lineage func (e *RecordError) Error() string
@@ -625,6 +627,7 @@ lineage func (s *Service) HeadAt(ctx context.Context, history string, sequence u
 lineage func (s *Service) List(ctx context.Context, q Query) (page Page, result error)
 lineage func (s *Service) OnCommit(hook func(sequence uint64)) (stop func())
 lineage func (s *Service) Record(ctx context.Context, r Record) (id ID, result error)
+lineage func (s *Service) RecordBatch(ctx context.Context, records []Record) (ids []ID, result error)
 lineage func (s *Service) Sequence(ctx context.Context) (uint64, error)
 lineage func (s *Service) Traverse(ctx context.Context, q TraversalQuery) (page TraversalPage, result error)
 lineage func (s *Service) ValidateActivity(_ context.Context, id string) error
@@ -681,6 +684,8 @@ lineage type Page field Records []Record
 lineage type Page struct
 lineage type Query field Activity ID
 lineage type Query field ActivityKind string
+lineage type Query field After uint64
+lineage type Query field AsOf uint64
 lineage type Query field Cursor string
 lineage type Query field DependencyRole string
 lineage type Query field History string
@@ -688,6 +693,7 @@ lineage type Query field IncludeInternal bool
 lineage type Query field Kind string
 lineage type Query field Limit int
 lineage type Query field Metadata map[string]json.RawMessage
+lineage type Query field Order string
 lineage type Query field Ref *provenance.Ref
 lineage type Query field RelationshipKind string
 lineage type Query field Role string
@@ -728,6 +734,8 @@ lineage type TraversalPage field Nodes []Node
 lineage type TraversalPage field Reason string
 lineage type TraversalPage field Truncated bool
 lineage type TraversalPage struct
+lineage type TraversalQuery field After uint64
+lineage type TraversalQuery field AsOf uint64
 lineage type TraversalQuery field Cursor string
 lineage type TraversalQuery field DependencyRole string
 lineage type TraversalQuery field Direction string
@@ -737,6 +745,7 @@ lineage type TraversalQuery field Limit int
 lineage type TraversalQuery field MaxDepth int
 lineage type TraversalQuery field MaxNodes int
 lineage type TraversalQuery field MaxResults int
+lineage type TraversalQuery field Metadata map[string]json.RawMessage
 lineage type TraversalQuery field Root provenance.Ref
 lineage type TraversalQuery struct
 lineage var ErrClosed
@@ -1015,10 +1024,12 @@ storage func (s *Filesystem) Open(ctx context.Context, key string) (reader io.Re
 storage func (s *Filesystem) OpenSeekable(ctx context.Context, key string) (file File, result error)
 storage func (s *Filesystem) Put(ctx context.Context, key string, source io.Reader) (result error)
 storage func (s *Filesystem) Remove(ctx context.Context, key string, olderThan time.Time) (removed bool, result error)
+storage func (s *Filesystem) Root() string
 storage func (s *Filesystem) Stat(ctx context.Context, key string) (info Info, result error)
 storage func (s *Filesystem) SweepPending(ctx context.Context, olderThan time.Time) (removed int, result error)
 storage func (s *Filesystem) Walk(ctx context.Context, visit func(key string, info Info) error) (result error)
 storage func NewFilesystem(root string) (*Filesystem, error)
+storage func NewFilesystemWithBases(root string, extraBases ...string) (*Filesystem, error)
 storage func ValidateKey(key string) error
 storage type File interface
 storage type File method io.ReadSeekCloser

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/craggy-io/artifact-services/artifacts"
 	"github.com/craggy-io/artifact-services/internal/canon"
@@ -48,6 +50,12 @@ func queryValid(q Query) error {
 	if q.Limit < 0 || q.Limit > 1000 {
 		return ErrInvalid
 	}
+	if q.Order != "" && q.Order != OrderID && q.Order != OrderSequence {
+		return ErrInvalid
+	}
+	if q.AsOf > 0 && q.After > q.AsOf {
+		return ErrInvalid
+	}
 	if q.Ref != nil {
 		if err := q.Ref.Validate(); err != nil {
 			return errors.Join(ErrInvalid, err)
@@ -66,13 +74,116 @@ func canonicalRef(ref provenance.Ref) provenance.Ref {
 	}
 	return ref
 }
+
+// graphKey normalizes equivalent reference spellings (including omitted vs. explicit
+// GrammarVersion) so traversal maps and endpoint postings always join.
+func graphKey(ref provenance.Ref) provenance.Ref {
+	ref = canonicalRef(ref)
+	if ref.Version == provenance.GrammarVersion {
+		ref.Version = 0
+	}
+	return ref
+}
+
+func exactRefKey(ref provenance.Ref) string {
+	r := graphKey(ref)
+	var b strings.Builder
+	b.Grow(r.Weight() + 32)
+	writeStr := func(v string) {
+		var buf [20]byte
+		b.Write(strconv.AppendInt(buf[:0], int64(len(v)), 10))
+		b.WriteByte(':')
+		b.WriteString(v)
+		b.WriteByte(';')
+	}
+	writeInt := func(v int64) {
+		var buf [20]byte
+		b.Write(strconv.AppendInt(buf[:0], v, 10))
+		b.WriteByte(';')
+	}
+	writeInt(int64(r.Version))
+	writeStr(r.Artifact)
+	writeStr(r.Revision)
+	writeStr(r.Schema)
+	writeStr(r.Row)
+	writeStr(r.Column)
+	writeStr(r.Occurrence)
+	writeStr(r.Digest)
+	writeStr(r.Path)
+	writeInt(r.Offset)
+	writeInt(r.Length)
+	writeStr(r.Assertion)
+	writeStr(r.Activity)
+	writeStr(r.URL)
+	writeStr(r.Retrieval)
+	return b.String()
+}
+
+func refAnchorKeys(resolved provenance.Ref) []string {
+	keys := make([]string, 0, 2)
+	if resolved.Artifact != "" {
+		keys = append(keys, journal.IndexKey("a", resolved.Artifact))
+	}
+	if resolved.Revision != "" {
+		keys = append(keys, journal.IndexKey("r", resolved.Revision))
+	}
+	if resolved.Occurrence != "" {
+		keys = append(keys, journal.IndexKey("o", resolved.Occurrence))
+	}
+	if resolved.Digest != "" {
+		keys = append(keys, journal.IndexKey("d", resolved.Digest))
+	}
+	if resolved.Assertion != "" {
+		keys = append(keys, journal.IndexKey("s", resolved.Assertion))
+	}
+	if resolved.Activity != "" {
+		keys = append(keys, journal.IndexKey("c", resolved.Activity))
+	}
+	if resolved.URL != "" {
+		keys = append(keys, journal.IndexKey("u", resolved.URL, resolved.Retrieval))
+	}
+	return keys
+}
+
+func (s *Service) resolveLocked(ref provenance.Ref) provenance.Ref {
+	if ref.Revision != "" && ref.Artifact == "" {
+		if art, ok := s.revArtifacts[ID(ref.Revision)]; ok {
+			ref.Artifact = string(art)
+		}
+	}
+	return canonicalRef(ref)
+}
+
 func (s *Service) resolve(ref provenance.Ref) provenance.Ref {
 	if ref.Revision != "" && ref.Artifact == "" {
-		if p, ok := s.lookup(ID(ref.Revision)); ok && p.Record.Revision != nil {
+		s.mu.RLock()
+		art, ok := s.revArtifacts[ID(ref.Revision)]
+		s.mu.RUnlock()
+		if ok {
+			ref.Artifact = string(art)
+		} else if p, found := s.lookup(ID(ref.Revision)); found && p.Record.Revision != nil {
 			ref.Artifact = string(p.Record.Revision.Artifact)
 		}
 	}
 	return canonicalRef(ref)
+}
+
+func (s *Service) refCandidatesLocked(qRef provenance.Ref, role, depRole string) []uint64 {
+	ev := s.evidenceSeqs[:len(s.evidenceSeqs):len(s.evidenceSeqs)]
+	if depRole != "" {
+		return ev
+	}
+	want := s.resolveLocked(qRef)
+	anchors := refAnchorKeys(want)
+	lists := make([][]uint64, 0, len(anchors))
+	for _, k := range anchors {
+		lists = append(lists, s.refs.Snapshot(k))
+	}
+	direct := journal.Intersect(lists)
+	if role == "" || role == "input" || role == "output" {
+		return journal.Unite(direct, ev)
+	}
+	return direct
 }
 func (s *Service) List(ctx context.Context, q Query) (page Page, result error) {
 	ctx, span := start(ctx, "list", "")
@@ -101,6 +212,9 @@ func (s *Service) List(ctx context.Context, q Query) (page Page, result error) {
 	}
 	if q.Limit == 0 {
 		q.Limit = 100
+	}
+	if q.Order == OrderID {
+		q.Order = ""
 	}
 	cursor := q.Cursor
 	q.Cursor = ""
@@ -132,7 +246,11 @@ func (s *Service) List(ctx context.Context, q Query) (page Page, result error) {
 		if err := s.eachCandidate(ctx, q, visit); err != nil {
 			return nil, err
 		}
-		sort.Slice(hits, func(i, j int) bool { return hits[i].id < hits[j].id })
+		if q.Order == OrderSequence {
+			sort.Slice(hits, func(i, j int) bool { return hits[i].sequence < hits[j].sequence })
+		} else {
+			sort.Slice(hits, func(i, j int) bool { return hits[i].id < hits[j].id })
+		}
 		ordered := make([]uint64, len(hits))
 		for i, h := range hits {
 			ordered[i] = h.sequence
@@ -164,6 +282,9 @@ func (s *Service) List(ctx context.Context, q Query) (page Page, result error) {
 // eachCandidate answers from an index when the query has an indexed predicate, so
 // the scanned count is the matching records rather than the whole journal.
 func (s *Service) eachCandidate(ctx context.Context, q Query, visit func(persisted) error) error {
+	if q.AsOf > 0 && q.After >= q.AsOf {
+		return nil
+	}
 	s.mu.RLock()
 	var lists [][]uint64
 	if q.History != "" {
@@ -172,10 +293,18 @@ func (s *Service) eachCandidate(ctx context.Context, q Query, visit func(persist
 	for key, value := range q.Metadata {
 		lists = append(lists, s.metadata.Snapshot(journal.IndexKey(key, string(value))))
 	}
+	if q.Ref != nil {
+		lists = append(lists, s.refCandidatesLocked(*q.Ref, q.Role, q.DependencyRole))
+	}
 	s.mu.RUnlock()
 	if len(lists) > 0 {
-		sort.Slice(lists, func(i, j int) bool { return len(lists[i]) < len(lists[j]) })
-		for _, sequence := range lists[0] {
+		for _, sequence := range journal.Intersect(lists) {
+			if q.After > 0 && sequence <= q.After {
+				continue
+			}
+			if q.AsOf > 0 && sequence > q.AsOf {
+				break
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -193,7 +322,7 @@ func (s *Service) eachCandidate(ctx context.Context, q Query, visit func(persist
 		}
 		return nil
 	}
-	return s.journal.Scan(ctx, 0, 0, func(entry journal.Entry) error {
+	return s.journal.Scan(ctx, q.After, q.AsOf, func(entry journal.Entry) error {
 		p, err := decodePersisted(entry)
 		if err != nil {
 			return err
@@ -203,6 +332,12 @@ func (s *Service) eachCandidate(ctx context.Context, q Query, visit func(persist
 }
 
 func (s *Service) matchRecord(ctx context.Context, q Query, p persisted, budget *mappingBudget, work *int) (bool, error) {
+	if q.After > 0 && p.Record.Sequence <= q.After {
+		return false, nil
+	}
+	if q.AsOf > 0 && p.Record.Sequence > q.AsOf {
+		return false, nil
+	}
 	if !q.IncludeInternal && p.Category == observability.Internal {
 		return false, nil
 	}
@@ -305,6 +440,27 @@ type traversalItem struct {
 	Coverage  []provenance.Coverage
 }
 
+func normalizeFreePredicates(metadata map[string]json.RawMessage) (map[string]json.RawMessage, error) {
+	if len(metadata) == 0 {
+		return nil, nil
+	}
+	if len(metadata) > 16 {
+		return nil, fmt.Errorf("%w: predicate count", ErrInvalid)
+	}
+	predicates := make(map[string]json.RawMessage, len(metadata))
+	for key, value := range metadata {
+		if key == "" || len(key) > 256 {
+			return nil, fmt.Errorf("%w: metadata key", ErrInvalid)
+		}
+		normalized, err := canon.IndexedScalar(value)
+		if err != nil {
+			return nil, fmt.Errorf("%w: metadata %q: %w", ErrInvalid, key, err)
+		}
+		predicates[key] = normalized
+	}
+	return predicates, nil
+}
+
 func normalizeTraversal(q *TraversalQuery) error {
 	if err := q.Root.Validate(); err != nil {
 		return errors.Join(ErrInvalid, err)
@@ -315,6 +471,14 @@ func normalizeTraversal(q *TraversalQuery) error {
 	if q.Direction != "outgoing" && q.Direction != "incoming" && q.Direction != "both" {
 		return ErrInvalid
 	}
+	if q.AsOf > 0 && q.After > q.AsOf {
+		return ErrInvalid
+	}
+	metadata, err := normalizeFreePredicates(q.Metadata)
+	if err != nil {
+		return err
+	}
+	q.Metadata = metadata
 	if len(q.Kinds) == 0 {
 		q.Kinds = []string{"derived-from"}
 	}
@@ -404,16 +568,20 @@ func recordMetadata(r Record) map[string]json.RawMessage {
 }
 
 func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]traversalItem, error) {
-	// Records stream from the journal, bounded to the sequence at the start. Only
-	// edges within the work budget, and revisions actually mentioned, stay resident.
+	// Edges are expanded lazily along the BFS frontier from resident endpoint
+	// postings, bounded to effectiveMax and within the work budget.
 	watermark := s.journal.Sequence()
+	effectiveMax := watermark
+	if q.AsOf > 0 && q.AsOf < effectiveMax {
+		effectiveMax = q.AsOf
+	}
 	records := map[ID]*persisted{}
 	lookup := func(id ID) *persisted {
 		if p, ok := records[id]; ok {
 			return p
 		}
 		var found *persisted
-		if p, ok := s.lookup(id); ok && p.Record.Sequence <= watermark {
+		if p, ok := s.lookup(id); ok && p.Record.Sequence <= effectiveMax {
 			found = &p
 		}
 		records[id] = found
@@ -421,13 +589,56 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 	}
 	resolve := func(ref provenance.Ref) provenance.Ref {
 		if ref.Revision != "" && ref.Artifact == "" {
-			if p := lookup(ID(ref.Revision)); p != nil && p.Record.Revision != nil {
+			s.mu.RLock()
+			art, ok := s.revArtifacts[ID(ref.Revision)]
+			s.mu.RUnlock()
+			if ok {
+				if p := lookup(ID(ref.Revision)); p != nil && p.Record.Revision != nil {
+					ref.Artifact = string(art)
+				}
+			} else if p := lookup(ID(ref.Revision)); p != nil && p.Record.Revision != nil {
 				ref.Artifact = string(p.Record.Revision.Artifact)
 			}
 		}
 		return canonicalRef(ref)
 	}
-	// All adjacency is bounded independently of user result/page limits.
+	matchesMetadata := func(r Record) bool {
+		if len(q.Metadata) == 0 {
+			return true
+		}
+		meta := recordMetadata(r)
+		var actMeta map[string]json.RawMessage
+		actLoaded := false
+		for key, want := range q.Metadata {
+			have, ok := meta[key]
+			if !ok {
+				if !actLoaded {
+					actLoaded = true
+					var actID ID
+					if r.Relationship != nil {
+						actID = r.Relationship.Activity
+					} else if r.Revision != nil {
+						actID = r.Revision.Activity
+					}
+					if actID != "" {
+						if p := lookup(actID); p != nil && p.Record.Activity != nil {
+							actMeta = p.Record.Activity.Metadata
+						}
+					}
+				}
+				have, ok = actMeta[key]
+			}
+			if !ok {
+				return false
+			}
+			norm, err := canon.IndexedScalar(have)
+			if err != nil || !bytes.Equal(norm, want) {
+				return false
+			}
+		}
+		return true
+	}
+	// All expanded adjacency is bounded independently of user result/page limits.
 	type candidate struct {
 		edge     Edge
 		internal bool
@@ -456,35 +667,43 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 		e.To = resolve(e.To)
 		c := candidate{edge: e, internal: internal}
 		if q.Direction == "outgoing" || q.Direction == "both" {
-			adjacency[e.From] = append(adjacency[e.From], c)
+			fromK := graphKey(e.From)
+			adjacency[fromK] = append(adjacency[fromK], c)
 		}
 		if q.Direction == "incoming" || q.Direction == "both" {
-			adjacency[e.To] = append(adjacency[e.To], c)
+			toK := graphKey(e.To)
+			adjacency[toK] = append(adjacency[toK], c)
 		}
 		return nil
 	}
-	err := s.journal.Scan(ctx, 0, watermark, func(entry journal.Entry) error {
-		p, err := decodePersisted(entry)
-		if err != nil {
-			return err
-		}
-		r := p.Record
-		internal := p.Category == observability.Internal
-		if e := r.Relationship; e != nil {
-			if err := add(Edge{ID: string(r.ID), Kind: e.Kind, From: e.From, To: e.To, Activity: e.Activity}, internal); err != nil {
-				return err
+	if q.After < effectiveMax && selected["derived-from"] && (q.Root.Detailed() || q.DependencyRole != "") {
+		s.mu.RLock()
+		evSeqs := s.evidenceSeqs[:len(s.evidenceSeqs):len(s.evidenceSeqs)]
+		s.mu.RUnlock()
+		for _, seq := range evSeqs {
+			if q.After > 0 && seq <= q.After {
+				continue
 			}
-		}
-		if v := r.Revision; v != nil {
-			for _, parent := range v.Parents {
-				if err := add(Edge{ID: fmt.Sprintf("%s/%s", r.ID, parent), Kind: "revision-of", From: provenance.Ref{Revision: string(r.ID), Artifact: string(v.Artifact)}, To: provenance.Ref{Revision: string(parent)}, Activity: v.Activity}, internal); err != nil {
-					return err
-				}
+			if seq > effectiveMax {
+				break
 			}
-		}
-		if selected["derived-from"] && (q.Root.Detailed() || q.DependencyRole != "") {
-
-			err := s.eachMappingBudget(ctx, r, budget, func(index int, e Evidence, m provenance.Mapping) error {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			entry, err := s.journal.At(seq)
+			if err != nil {
+				return nil, err
+			}
+			p, err := decodePersisted(entry)
+			if err != nil {
+				return nil, err
+			}
+			r := p.Record
+			if !matchesMetadata(r) {
+				continue
+			}
+			internal := p.Category == observability.Internal
+			err = s.eachMappingBudget(ctx, r, budget, func(index int, e Evidence, m provenance.Mapping) error {
 				coverageID := string(r.ID) + "/" + string(e.Artifact) + "/" + e.Path
 				refs := []provenance.Ref{m.Output}
 				for _, d := range m.Inputs {
@@ -493,16 +712,16 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 					}
 				}
 				for _, ref := range refs {
-					ref = resolve(ref)
-					if coverageNodes[ref] == nil {
-						coverageNodes[ref] = map[string]provenance.Coverage{}
+					k := graphKey(resolve(ref))
+					if coverageNodes[k] == nil {
+						coverageNodes[k] = map[string]provenance.Coverage{}
 					}
-					if _, ok := coverageNodes[ref][coverageID]; !ok {
+					if _, ok := coverageNodes[k][coverageID]; !ok {
 						workBytes += 256 + len(coverageID)
 						if workBytes > 32<<20 {
 							return ErrLimit
 						}
-						coverageNodes[ref][coverageID] = e.Coverage
+						coverageNodes[k][coverageID] = e.Coverage
 					}
 				}
 				for i, d := range m.Inputs {
@@ -518,33 +737,93 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 				return nil
 			})
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	for key := range adjacency {
-		sort.Slice(adjacency[key], func(i, j int) bool {
-			a, b := adjacency[key][i].edge, adjacency[key][j].edge
+
+	expanded := map[provenance.Ref]bool{}
+	loadedDirect := map[uint64]bool{}
+	expandNode := func(ref provenance.Ref) error {
+		k := graphKey(ref)
+		if expanded[k] {
+			return nil
+		}
+		expanded[k] = true
+		if q.After >= effectiveMax {
+			return nil
+		}
+		keyStr := exactRefKey(k)
+		s.mu.RLock()
+		var outList, inList []uint64
+		if q.Direction == "outgoing" || q.Direction == "both" {
+			outList = s.outEdges.Snapshot(keyStr)
+		}
+		if q.Direction == "incoming" || q.Direction == "both" {
+			inList = s.inEdges.Snapshot(keyStr)
+		}
+		s.mu.RUnlock()
+		for _, seq := range journal.Unite(outList, inList) {
+			if q.After > 0 && seq <= q.After {
+				continue
+			}
+			if seq > effectiveMax {
+				break
+			}
+			if loadedDirect[seq] {
+				continue
+			}
+			loadedDirect[seq] = true
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			entry, err := s.journal.At(seq)
+			if err != nil {
+				return err
+			}
+			p, err := decodePersisted(entry)
+			if err != nil {
+				return err
+			}
+			r := p.Record
+			if !matchesMetadata(r) {
+				continue
+			}
+			internal := p.Category == observability.Internal
+			if e := r.Relationship; e != nil {
+				if err := add(Edge{ID: string(r.ID), Kind: e.Kind, From: e.From, To: e.To, Activity: e.Activity}, internal); err != nil {
+					return err
+				}
+			}
+			if v := r.Revision; v != nil {
+				for _, parent := range v.Parents {
+					if err := add(Edge{ID: fmt.Sprintf("%s/%s", r.ID, parent), Kind: "revision-of", From: provenance.Ref{Revision: string(r.ID), Artifact: string(v.Artifact)}, To: provenance.Ref{Revision: string(parent)}, Activity: v.Activity}, internal); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		sort.Slice(adjacency[k], func(i, j int) bool {
+			a, b := adjacency[k][i].edge, adjacency[k][j].edge
 			if a.Kind != b.Kind {
 				return a.Kind < b.Kind
 			}
 			return a.ID < b.ID
 		})
+		return nil
 	}
+
 	root := resolve(q.Root)
+	rootKey := graphKey(root)
 	queue := []Node{{Ref: root, Depth: 0}}
-	seenNodes := map[provenance.Ref]bool{root: true}
+	seenNodes := map[provenance.Ref]bool{rootKey: true}
 	// Edge IDs join record IDs with '/', and record IDs may themselves contain
 	// '/', so identity must include the resolved endpoints, not just the ID text.
 	type edgeKey struct {
 		kind, id string
 		from, to provenance.Ref
 	}
-	keyOf := func(e Edge) edgeKey { return edgeKey{e.Kind, e.ID, e.From, e.To} }
+	keyOf := func(e Edge) edgeKey { return edgeKey{e.Kind, e.ID, graphKey(e.From), graphKey(e.To)} }
 	seenEdges := map[edgeKey]bool{}
 	nodes := []Node{}
 	edges := []Edge{}
@@ -598,8 +877,12 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 		}
 		node := queue[0]
 		queue = queue[1:]
+		nodeK := graphKey(node.Ref)
+		if err := expandNode(node.Ref); err != nil {
+			return nil, err
+		}
 		if visible(node.Ref) {
-			for id, coverage := range coverageNodes[node.Ref] {
+			for id, coverage := range coverageNodes[nodeK] {
 				selectedCoverage[id] = coverage
 				if len(selectedCoverage) > 64 {
 					return nil, ErrLimit
@@ -607,7 +890,7 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 			}
 		}
 		if node.Depth >= q.MaxDepth {
-			for _, c := range adjacency[node.Ref] {
+			for _, c := range adjacency[nodeK] {
 				if !seenEdges[keyOf(c.edge)] {
 					truncated = true
 					if reason == "" {
@@ -618,7 +901,7 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 			}
 			continue
 		}
-		for _, c := range adjacency[node.Ref] {
+		for _, c := range adjacency[nodeK] {
 			e := c.edge
 			identity := keyOf(e)
 			if seenEdges[identity] {
@@ -631,17 +914,18 @@ func (s *Service) traverseSnapshot(ctx context.Context, q TraversalQuery) ([]tra
 				break
 			}
 			other := e.To
-			if other == node.Ref {
+			if graphKey(other) == nodeK {
 				other = e.From
 			}
-			if !seenNodes[other] && len(seenNodes) >= q.MaxNodes {
+			otherK := graphKey(other)
+			if !seenNodes[otherK] && len(seenNodes) >= q.MaxNodes {
 				truncated = true
 				reason = "nodes"
 				continue
 			}
 			seenEdges[identity] = true
-			if !seenNodes[other] {
-				seenNodes[other] = true
+			if !seenNodes[otherK] {
+				seenNodes[otherK] = true
 				next := Node{Ref: other, Depth: node.Depth + 1}
 				queue = append(queue, next)
 				if visible(other) {

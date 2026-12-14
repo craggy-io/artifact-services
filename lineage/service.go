@@ -29,19 +29,24 @@ type persisted struct {
 // pointers and posting lists are resident. Lock order is the journal's lock, then
 // mu: Commit runs hooks holding the former that take the latter.
 type Service struct {
-	artifacts  artifacts.Store
-	options    Options
-	journal    *journal.Store
-	indexed    map[string]bool
-	resolver   provenance.Resolver
-	mu         sync.RWMutex
-	heads      map[string]ID
-	histories  journal.Postings
-	metadata   journal.Postings
-	closed     bool
-	closeDone  bool
-	pages      *pager.Cache[uint64]
-	traversals *pager.Cache[traversalItem]
+	artifacts    artifacts.Store
+	options      Options
+	journal      *journal.Store
+	indexed      map[string]bool
+	resolver     provenance.Resolver
+	mu           sync.RWMutex
+	heads        map[string]ID
+	revArtifacts map[ID]artifacts.ID
+	histories    journal.Postings
+	metadata     journal.Postings
+	refs         journal.Postings
+	outEdges     journal.Postings
+	inEdges      journal.Postings
+	evidenceSeqs []uint64
+	closed       bool
+	closeDone    bool
+	pages        *pager.Cache[uint64]
+	traversals   *pager.Cache[traversalItem]
 }
 
 var _ Store = (*Service)(nil)
@@ -70,7 +75,20 @@ func New(store artifacts.Store, options Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Service{artifacts: store, options: options, indexed: indexed, heads: map[string]ID{}, histories: journal.Postings{}, metadata: journal.Postings{}, pages: pager.New[uint64](), traversals: pager.New[traversalItem]()}
+	s := &Service{
+		artifacts:    store,
+		options:      options,
+		indexed:      indexed,
+		heads:        map[string]ID{},
+		revArtifacts: map[ID]artifacts.ID{},
+		histories:    journal.Postings{},
+		metadata:     journal.Postings{},
+		refs:         journal.Postings{},
+		outEdges:     journal.Postings{},
+		inEdges:      journal.Postings{},
+		pages:        pager.New[uint64](),
+		traversals:   pager.New[traversalItem](),
+	}
 	s.resolver = provenance.Resolver{
 		Revision: s.ValidateRevision,
 		Artifact: func(ctx context.Context, id string) error {
@@ -142,9 +160,12 @@ func decodePersisted(entry journal.Entry) (persisted, error) {
 // applyIndexes updates resident state for a committed record. Callers hold mu or
 // have exclusive access during open.
 func (s *Service) applyIndexes(r Record, sequence uint64) {
-	if v := r.Revision; v != nil && v.History != "" {
-		s.heads[v.History] = r.ID
-		s.histories.Add(v.History, sequence)
+	if v := r.Revision; v != nil {
+		s.revArtifacts[r.ID] = v.Artifact
+		if v.History != "" {
+			s.heads[v.History] = r.ID
+			s.histories.Add(v.History, sequence)
+		}
 	}
 	for key, value := range recordMetadata(r) {
 		if s.indexed[key] {
@@ -152,6 +173,50 @@ func (s *Service) applyIndexes(r Record, sequence uint64) {
 				s.metadata.Add(journal.IndexKey(key, string(normalized)), sequence)
 			}
 		}
+	}
+	seenRefKeys := map[string]bool{}
+	addRef := func(raw provenance.Ref) {
+		resolved := s.resolveLocked(raw)
+		for _, k := range refAnchorKeys(resolved) {
+			if !seenRefKeys[k] {
+				seenRefKeys[k] = true
+				s.refs.Add(k, sequence)
+			}
+		}
+	}
+	if a := r.Activity; a != nil {
+		for _, ref := range a.Inputs {
+			addRef(ref)
+		}
+		for _, ref := range a.Outputs {
+			addRef(ref)
+		}
+	}
+	if e := r.Relationship; e != nil {
+		addRef(e.From)
+		addRef(e.To)
+		s.outEdges.Add(exactRefKey(s.resolveLocked(e.From)), sequence)
+		s.inEdges.Add(exactRefKey(s.resolveLocked(e.To)), sequence)
+	}
+	if v := r.Revision; v != nil {
+		snap := provenance.Ref{Artifact: string(v.Artifact), Revision: string(r.ID)}
+		addRef(snap)
+		if len(v.Parents) > 0 {
+			s.outEdges.Add(exactRefKey(snap), sequence)
+			seenIn := map[string]bool{}
+			for _, parent := range v.Parents {
+				pref := provenance.Ref{Revision: string(parent)}
+				addRef(pref)
+				inKey := exactRefKey(s.resolveLocked(pref))
+				if !seenIn[inKey] {
+					seenIn[inKey] = true
+					s.inEdges.Add(inKey, sequence)
+				}
+			}
+		}
+	}
+	if len(evidence(r)) > 0 {
+		s.evidenceSeqs = append(s.evidenceSeqs, sequence)
 	}
 }
 
@@ -351,17 +416,154 @@ func (s *Service) Record(ctx context.Context, r Record) (id ID, result error) {
 	_, reused, err = s.journal.Commit(ctx, txn)
 	committed = err == nil
 	if err != nil {
-		switch {
-		case errors.Is(err, journal.ErrConflict):
-			err = errors.Join(ErrConflict, err)
-		case errors.Is(err, journal.ErrCapacity):
-			err = errors.Join(ErrLimit, err)
-		case errors.Is(err, journal.ErrClosed):
-			err = errors.Join(closedError(), err)
-		}
-		return r.ID, &RecordError{ID: r.ID, Committed: false, Err: err}
+		return r.ID, &RecordError{ID: r.ID, Committed: false, Err: mapCommitErr(err)}
 	}
 	return r.ID, nil
+}
+
+func mapCommitErr(err error) error {
+	switch {
+	case errors.Is(err, journal.ErrConflict):
+		return errors.Join(ErrConflict, err)
+	case errors.Is(err, journal.ErrCapacity):
+		return errors.Join(ErrLimit, err)
+	case errors.Is(err, journal.ErrClosed):
+		return errors.Join(closedError(), err)
+	default:
+		return err
+	}
+}
+
+type batchHeadFail struct {
+	id  ID
+	err error
+}
+
+func (e *batchHeadFail) Error() string { return e.err.Error() }
+func (e *batchHeadFail) Unwrap() error { return e.err }
+
+// RecordBatch validates and commits records in order. An establishing Activity or
+// parent Revision earlier in the batch may be referenced by later records in the
+// same batch. On the local file journal all non-reused records are written and
+// flushed in one sync; if validation, conflict checking, head checking, or
+// capacity fails on any item, nothing in the batch is committed.
+func (s *Service) RecordBatch(ctx context.Context, records []Record) (ids []ID, result error) {
+	category := observability.CategoryFrom(ctx)
+	ctx, span := start(ctx, "record_batch", "")
+	var recordedCount, reusedCount int64
+	defer func() {
+		if recordedCount > 0 {
+			span.Count("recorded", recordedCount)
+		}
+		if reusedCount > 0 {
+			span.Count("reused", reusedCount)
+		}
+		span.End(result)
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.requireOpen(ctx); err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+	if len(records) > 10000 {
+		return nil, ErrLimit
+	}
+	ids = make([]ID, len(records))
+	clean := make([]Record, len(records))
+	items := make([]journal.BatchItem, len(records))
+	overlay := make(map[ID]Record, len(records))
+	rawByID := make(map[ID][]byte, len(records))
+	vctx := observability.WithInternal(ctx)
+	for i, r := range records {
+		ids[i] = r.ID
+		r.Sequence = 0
+		encoded, err := canon.Marshal(r)
+		if err != nil {
+			return nil, &RecordError{ID: r.ID, Committed: false, Err: fmt.Errorf("%w: %v", ErrInvalid, err)}
+		}
+		if len(encoded) > 1<<20 {
+			return nil, &RecordError{ID: r.ID, Committed: false, Err: ErrLimit}
+		}
+		if err := json.Unmarshal(encoded, &r); err != nil {
+			return nil, &RecordError{ID: r.ID, Committed: false, Err: err}
+		}
+		if prev, dup := rawByID[r.ID]; dup {
+			if !bytes.Equal(prev, encoded) {
+				return nil, &RecordError{ID: r.ID, Committed: false, Err: ErrConflict}
+			}
+		} else {
+			if err := s.validateRecordOverlay(vctx, r, overlay); err != nil {
+				return nil, &RecordError{ID: r.ID, Committed: false, Err: err}
+			}
+			overlay[r.ID] = r
+			rawByID[r.ID] = encoded
+		}
+		envelope, err := canon.Marshal(persisted{Record: r, Category: category})
+		if err != nil {
+			return nil, &RecordError{ID: r.ID, Committed: false, Err: err}
+		}
+		clean[i] = r
+		items[i] = journal.BatchItem{Key: string(r.ID), Data: envelope}
+	}
+	if err := s.requireOpen(ctx); err != nil {
+		return nil, err
+	}
+	check := func(reused []bool) error {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		heads := map[string]ID{}
+		for i, r := range clean {
+			if reused[i] {
+				continue
+			}
+			v := r.Revision
+			if v == nil || v.History == "" {
+				continue
+			}
+			head, ok := heads[v.History]
+			if !ok {
+				head = s.heads[v.History]
+			}
+			var expected ID
+			if len(v.Parents) == 1 {
+				expected = v.Parents[0]
+			}
+			if len(v.Parents) > 1 || head != expected {
+				return &batchHeadFail{id: r.ID, err: &HeadConflictError{History: v.History, Expected: expected, Actual: head}}
+			}
+			heads[v.History] = r.ID
+		}
+		return nil
+	}
+	apply := func(i int, entry journal.Entry) {
+		s.mu.Lock()
+		s.applyIndexes(clean[i], entry.Sequence)
+		s.mu.Unlock()
+	}
+	results, err := s.journal.CommitBatch(ctx, items, check, apply)
+	if err != nil {
+		var hf *batchHeadFail
+		if errors.As(err, &hf) {
+			return nil, &RecordError{ID: hf.id, Committed: false, Err: hf.err}
+		}
+		var be *journal.BatchItemError
+		if errors.As(err, &be) {
+			return nil, &RecordError{ID: ID(be.Key), Committed: be.Committed, Err: mapCommitErr(be.Err)}
+		}
+		return nil, mapCommitErr(err)
+	}
+	for _, res := range results {
+		if res.Reused {
+			reusedCount++
+		} else {
+			recordedCount++
+		}
+	}
+	return ids, nil
 }
 
 // checkHead runs inside the commit critical section.
@@ -496,13 +698,33 @@ func (s *Service) ValidateRevision(_ context.Context, revision, artifact string)
 }
 
 func (s *Service) validateRef(ctx context.Context, ref provenance.Ref) error {
+	return s.validateRefOverlay(ctx, ref, nil)
+}
+
+func (s *Service) validateRefOverlay(ctx context.Context, ref provenance.Ref, overlay map[ID]Record) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := ref.Validate(); err != nil {
 		return errors.Join(ErrInvalid, err)
 	}
-	return s.resolver.Check(ctx, ref)
+	if len(overlay) == 0 {
+		return s.resolver.Check(ctx, ref)
+	}
+	res := s.resolver
+	res.Revision = func(ctx context.Context, revision, artifact string) error {
+		if r, ok := overlay[ID(revision)]; ok && r.Revision != nil {
+			if artifact != "" && string(r.Revision.Artifact) != artifact {
+				return fmt.Errorf("%w: revision/artifact mismatch", ErrInvalid)
+			}
+			return nil
+		}
+		return s.ValidateRevision(ctx, revision, artifact)
+	}
+	res.Activity = func(ctx context.Context, id string) error {
+		return s.validateActivityOverlay(ID(id), overlay)
+	}
+	return res.Check(ctx, ref)
 }
 
 // ValidateActivity reports whether an activity exists. Wire it into another layer's
@@ -512,7 +734,14 @@ func (s *Service) ValidateActivity(_ context.Context, id string) error {
 }
 
 func (s *Service) validateActivity(id ID) error {
+	return s.validateActivityOverlay(id, nil)
+}
+
+func (s *Service) validateActivityOverlay(id ID, overlay map[ID]Record) error {
 	if id == "" {
+		return nil
+	}
+	if r, ok := overlay[id]; ok && r.Activity != nil {
 		return nil
 	}
 	p, ok := s.lookup(id)
@@ -521,7 +750,12 @@ func (s *Service) validateActivity(id ID) error {
 	}
 	return nil
 }
+
 func (s *Service) validateRecord(ctx context.Context, r Record) error {
+	return s.validateRecordOverlay(ctx, r, nil)
+}
+
+func (s *Service) validateRecordOverlay(ctx context.Context, r Record, overlay map[ID]Record) error {
 	if !validID(r.ID) {
 		return ErrInvalid
 	}
@@ -547,7 +781,7 @@ func (s *Service) validateRecord(ctx context.Context, r Record) error {
 			return ErrInvalid
 		}
 		refs = append(refs, e.From, e.To)
-		if err := s.validateActivity(e.Activity); err != nil {
+		if err := s.validateActivityOverlay(e.Activity, overlay); err != nil {
 			return err
 		}
 	}
@@ -565,12 +799,15 @@ func (s *Service) validateRecord(ctx context.Context, r Record) error {
 				return ErrInvalid
 			}
 			seen[id] = true
+			if prev, inBatch := overlay[id]; inBatch && prev.Revision != nil {
+				continue
+			}
 			p, ok := s.lookup(id)
 			if !ok || p.Record.Revision == nil {
 				return fmt.Errorf("%w: parent revision", ErrNotFound)
 			}
 		}
-		if err := s.validateActivity(v.Activity); err != nil {
+		if err := s.validateActivityOverlay(v.Activity, overlay); err != nil {
 			return err
 		}
 	}
@@ -582,16 +819,16 @@ func (s *Service) validateRecord(ctx context.Context, r Record) error {
 		}
 	}
 	for _, ref := range refs {
-		if err := s.validateRef(ctx, ref); err != nil {
+		if err := s.validateRefOverlay(ctx, ref, overlay); err != nil {
 			return err
 		}
 	}
 	return s.eachMapping(ctx, r, func(_ int, _ Evidence, m provenance.Mapping) error {
-		if err := s.validateRef(ctx, m.Output); err != nil {
+		if err := s.validateRefOverlay(ctx, m.Output, overlay); err != nil {
 			return err
 		}
 		for _, d := range m.Inputs {
-			if err := s.validateRef(ctx, d.Ref); err != nil {
+			if err := s.validateRefOverlay(ctx, d.Ref, overlay); err != nil {
 				return err
 			}
 		}

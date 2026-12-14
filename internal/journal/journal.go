@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
@@ -265,6 +266,186 @@ func (s *Store) Commit(ctx context.Context, t Txn) (Entry, bool, error) {
 	crashpoint.Hit(crashpoint.JournalCommitted)
 	s.notify(e.Sequence)
 	return e, false, nil
+}
+
+// BatchItem is one key and canonical-JSON payload in a multi-record batch commit.
+type BatchItem struct {
+	Key  string
+	Data []byte
+}
+
+// BatchResult describes one item's outcome in CommitBatch.
+type BatchResult struct {
+	Entry  Entry
+	Reused bool
+}
+
+// BatchItemError identifies which batch item caused CommitBatch to fail.
+type BatchItemError struct {
+	Index     int
+	Key       string
+	Committed bool
+	Err       error
+}
+
+func (e *BatchItemError) Error() string {
+	return fmt.Sprintf("journal batch[%d] (%s): %v", e.Index, e.Key, e.Err)
+}
+
+func (e *BatchItemError) Unwrap() error { return e.Err }
+
+// CommitBatch commits items in order. On the local file log all non-reused
+// records are written and synced in one batch; if any item fails validation,
+// conflicts, or exceeds capacity, nothing is committed.
+func (s *Store) CommitBatch(ctx context.Context, items []BatchItem, check func(reused []bool) error, apply func(index int, entry Entry)) ([]BatchResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	normalized := make([]BatchItem, len(items))
+	for i, item := range items {
+		if err := requireKey(item.Key); err != nil {
+			return nil, &BatchItemError{Index: i, Key: item.Key, Err: err}
+		}
+		if len(item.Data) > maxRecord {
+			return nil, &BatchItemError{Index: i, Key: item.Key, Err: errors.New("journal: record size limit")}
+		}
+		canonical, err := canon.Normalize(item.Data)
+		if err != nil {
+			return nil, &BatchItemError{Index: i, Key: item.Key, Err: err}
+		}
+		normalized[i] = BatchItem{Key: item.Key, Data: canonical}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, ErrClosed
+	}
+
+	if fl, ok := s.log.(*fileLog); ok {
+		results, err := fl.appendBatch(ctx, normalized, func(pctx context.Context, latest uint64, reused []bool) error {
+			if err := s.catchUpLocked(pctx, latest); err != nil {
+				return err
+			}
+			if check != nil {
+				return check(reused)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		committedNew := false
+		for i, res := range results {
+			if res.Reused {
+				continue
+			}
+			committedNew = true
+			if apply != nil {
+				apply(i, res.Entry)
+			} else if s.follow != nil {
+				if err := s.follow(res.Entry); err != nil {
+					return results, &BatchItemError{Index: i, Key: normalized[i].Key, Committed: true, Err: &CommitError{Committed: true, Err: err}}
+				}
+			}
+			s.applied = res.Entry.Sequence
+		}
+		if committedNew {
+			crashpoint.Hit(crashpoint.JournalCommitted)
+			s.notify(s.applied)
+		}
+		return results, nil
+	}
+
+	// Shared/custom backend fallback: catch up and pre-validate all keys and check
+	// predicates before appending any item.
+	latest, err := s.log.Latest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.catchUpLocked(ctx, latest); err != nil {
+		return nil, err
+	}
+	results := make([]BatchResult, len(normalized))
+	reused := make([]bool, len(normalized))
+	dupOf := make([]int, len(normalized))
+	for i := range dupOf {
+		dupOf[i] = -1
+	}
+	seenData := make(map[string][]byte, len(normalized))
+	seenIdx := make(map[string]int, len(normalized))
+	for i, item := range normalized {
+		if existing, ok, gerr := s.log.Get(ctx, item.Key); gerr != nil {
+			return nil, &BatchItemError{Index: i, Key: item.Key, Err: gerr}
+		} else if ok {
+			if !bytes.Equal(existing.Data, item.Data) {
+				return nil, &BatchItemError{Index: i, Key: item.Key, Err: ErrConflict}
+			}
+			reused[i] = true
+			results[i] = BatchResult{Entry: existing, Reused: true}
+			continue
+		}
+		if prevData, dup := seenData[item.Key]; dup {
+			if !bytes.Equal(prevData, item.Data) {
+				return nil, &BatchItemError{Index: i, Key: item.Key, Err: ErrConflict}
+			}
+			reused[i] = true
+			dupOf[i] = seenIdx[item.Key]
+			continue
+		}
+		seenData[item.Key] = item.Data
+		seenIdx[item.Key] = i
+	}
+	if check != nil {
+		if err := check(reused); err != nil {
+			return nil, err
+		}
+	}
+	committedNew := false
+	for i, item := range normalized {
+		if reused[i] {
+			continue
+		}
+		e, existing, aerr := s.log.Append(ctx, item.Key, item.Data, func(pctx context.Context, latest uint64) error {
+			return s.catchUpLocked(pctx, latest)
+		})
+		if aerr != nil {
+			return results[:i], &BatchItemError{Index: i, Key: item.Key, Err: aerr}
+		}
+		if existing {
+			if !bytes.Equal(e.Data, item.Data) {
+				return results[:i], &BatchItemError{Index: i, Key: item.Key, Err: ErrConflict}
+			}
+			if cerr := s.catchUpLocked(ctx, e.Sequence); cerr != nil {
+				return results[:i], &BatchItemError{Index: i, Key: item.Key, Err: cerr}
+			}
+			results[i] = BatchResult{Entry: e, Reused: true}
+			continue
+		}
+		committedNew = true
+		if apply != nil {
+			apply(i, e)
+		} else if s.follow != nil {
+			if ferr := s.follow(e); ferr != nil {
+				return results[:i+1], &BatchItemError{Index: i, Key: item.Key, Committed: true, Err: &CommitError{Committed: true, Err: ferr}}
+			}
+		}
+		s.applied = e.Sequence
+		results[i] = BatchResult{Entry: e, Reused: false}
+	}
+	for i, src := range dupOf {
+		if src >= 0 {
+			results[i] = BatchResult{Entry: results[src].Entry, Reused: true}
+		}
+	}
+	if committedNew {
+		crashpoint.Hit(crashpoint.JournalCommitted)
+		s.notify(s.applied)
+	}
+	return results, nil
 }
 
 // Close stops commits, releases the log and ends subscribers. It is retryable: a

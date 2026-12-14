@@ -455,6 +455,108 @@ func (s *fileLog) Append(ctx context.Context, key string, data []byte, prepare f
 	return e, false, nil
 }
 
+func (s *fileLog) appendBatch(ctx context.Context, items []BatchItem, prepare func(ctx context.Context, latest uint64, reused []bool) error) ([]BatchResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	if s.poisoned != nil {
+		return nil, s.poisoned
+	}
+	results := make([]BatchResult, len(items))
+	reused := make([]bool, len(items))
+	dupOf := make([]int, len(items))
+	for i := range dupOf {
+		dupOf[i] = -1
+	}
+	seenData := make(map[string][]byte, len(items))
+	seenIdx := make(map[string]int, len(items))
+	newCount := 0
+	firstNew := -1
+	for i, item := range items {
+		if sequence, ok := s.index[item.Key]; ok {
+			old, err := s.readAt(s.offsets[sequence-1])
+			if err != nil {
+				return nil, &BatchItemError{Index: i, Key: item.Key, Err: err}
+			}
+			if !bytes.Equal(old.Data, item.Data) {
+				return nil, &BatchItemError{Index: i, Key: item.Key, Err: ErrConflict}
+			}
+			reused[i] = true
+			results[i] = BatchResult{Entry: old, Reused: true}
+			continue
+		}
+		if prevData, dup := seenData[item.Key]; dup {
+			if !bytes.Equal(prevData, item.Data) {
+				return nil, &BatchItemError{Index: i, Key: item.Key, Err: ErrConflict}
+			}
+			reused[i] = true
+			dupOf[i] = seenIdx[item.Key]
+			continue
+		}
+		seenData[item.Key] = item.Data
+		seenIdx[item.Key] = i
+		if firstNew < 0 {
+			firstNew = i
+		}
+		newCount++
+	}
+	if err := prepare(context.WithValue(ctx, committing{}, s), uint64(len(s.offsets)), reused); err != nil {
+		return nil, err
+	}
+	if newCount == 0 {
+		return results, nil
+	}
+	if len(s.offsets)+newCount > s.options.MaxRecords {
+		return nil, &BatchItemError{Index: firstNew, Key: items[firstNew].Key, Err: ErrCapacity}
+	}
+	type pendingFrame struct {
+		index int
+		entry Entry
+		size  int64
+	}
+	pending := make([]pendingFrame, 0, newCount)
+	var combined []byte
+	nextSeq := uint64(len(s.offsets)) + 1
+	for i, item := range items {
+		if reused[i] {
+			continue
+		}
+		e := Entry{Sequence: nextSeq, Key: item.Key, Data: item.Data}
+		nextSeq++
+		encoded, err := canon.Marshal(e)
+		if err != nil {
+			return nil, &BatchItemError{Index: i, Key: item.Key, Err: err}
+		}
+		frame := encodeFrame(encoded)
+		if len(encoded) > maxFrameSize || s.bytes+int64(len(combined))+int64(len(frame)) > s.options.MaxBytes {
+			return nil, &BatchItemError{Index: i, Key: item.Key, Err: ErrCapacity}
+		}
+		combined = append(combined, frame...)
+		pending = append(pending, pendingFrame{index: i, entry: e, size: int64(len(frame))})
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.writeFrame(combined); err != nil {
+		return nil, &BatchItemError{Index: firstNew, Key: items[firstNew].Key, Err: &CommitError{Err: err}}
+	}
+	for _, pf := range pending {
+		s.index[pf.entry.Key] = pf.entry.Sequence
+		s.offsets = append(s.offsets, s.end)
+		s.end += pf.size
+		s.bytes += pf.size
+		results[pf.index] = BatchResult{Entry: pf.entry, Reused: false}
+	}
+	for i, src := range dupOf {
+		if src >= 0 {
+			results[i] = BatchResult{Entry: results[src].Entry, Reused: true}
+		}
+	}
+	return results, nil
+}
+
 // Watch never fires: the lease makes this process the root's only writer.
 func (s *fileLog) Watch(func()) func() { return func() {} }
 
