@@ -18,6 +18,7 @@ has privileged access, so anything here could be rebuilt by a consumer.
 | [`testkit`](#testkit) | Build a full stack in a test |
 | [`sqlindex`](#sqlindex) | Query everything with read-only SQL (separate Go module) |
 | [`postgres`](#postgres) | Keep every journal in PostgreSQL, shared by several processes (separate Go module) |
+| [`sqlite`](#sqlite) | Keep every journal in one local SQLite WAL database, shared by several processes on one machine (separate Go module) |
 | [`gcs`](#gcs) | Keep blobs in a Google Cloud Storage bucket (separate Go module) |
 
 ## stack
@@ -200,6 +201,25 @@ database authentication. Size the pool for one held `LISTEN` connection plus a c
 a read per journal root: at least six for a full stack. `Backend.Close` stops the listener
 after the stacks close. Commit semantics are in [durability](durability.md#shared-backends).
 Its tests need `ARTIFACT_SERVICES_POSTGRES_DSN` and fail without it.
+
+## sqlite
+
+`github.com/craggy-io/artifact-services/adapters/sqlite` keeps every journal root in one
+local SQLite WAL database (`journals.db`), so any number of processes on the same machine
+(a host process, MCP tool servers, CLI inspection commands) can open and serve one stack
+concurrently without exclusive file leases. It uses pure-Go `modernc.org/sqlite` in a
+separate Go module so the core stays dependency-free.
+
+- `Open(ctx, path, Options)` opens or creates the WAL database (`ReadOnly: true` opens
+  with `mode=ro` and `query_only=1`; `Append` returns `ErrReadOnly`). `Journals()` returns
+  a `backend.Journals` for `stack.Options.Journals`, and `Opener(name)` opens one root.
+- `OpenArtifacts(ctx, storeDir, OpenArtifactsOptions)` opens `<storeDir>/blobs` (honouring
+  `blobs/BASES`) and `<storeDir>/journals.db`'s `"catalog"` root with its persisted
+  `IndexedMetadata` for plugins or CLI tools that need direct multi-process `CAS` +
+  `Artifacts` access without opening `lineage` or `assertions`.
+- `MigrateFileRoots(ctx, dbPath, roots)` atomically imports legacy `ASJOURNAL1` file-log
+  roots (`catalog`, `lineage`, `assertions`) into a new `journals.db` once, preserving
+  configs, sequences, keys, and canonical payloads.
 
 ## gcs
 

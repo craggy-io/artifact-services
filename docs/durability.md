@@ -34,9 +34,11 @@ journal refuses further commits until it is reopened.
 
 By default each journal root is a local file under an exclusive OS lease, so one live
 process owns it. The [`backend`](../backend/backend.go) seam lets a root live in a shared
-log instead, so several processes serve one stack: [`adapters/postgres`](adapters.md#postgres)
-for journals and [`adapters/gcs`](adapters.md#gcs) for blobs. The local backends stay the
-default and lose nothing. With a shared backend:
+log instead, so several processes serve one stack: [`adapters/sqlite`](adapters.md#sqlite)
+for local multi-process stacks over SQLite WAL + `storage.Filesystem`, or
+[`adapters/postgres`](adapters.md#postgres) for journals and
+[`adapters/gcs`](adapters.md#gcs) for blobs across machines. The local file backend stays
+the default and loses nothing. With a shared backend:
 
 - **Commit order is sequence order.** A commit is one PostgreSQL transaction that locks its
   root's row, so sequences stay contiguous and the change feed's resume position never
