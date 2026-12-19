@@ -43,10 +43,13 @@ type Options struct {
 	ArtifactMetadata   []string
 	LineageMetadata    []string
 	MaxArtifactEntries int64
-	MaxRecords         int
-	MaxBytes           int64
-	Objects            objects.Options
-	Relaxed            bool
+	// MaxMaterializedArtifactEntries bounds artifacts.Service.Get, which holds a whole
+	// entry list in memory. Zero keeps the artifacts default.
+	MaxMaterializedArtifactEntries int
+	MaxRecords                     int
+	MaxBytes                       int64
+	Objects                        objects.Options
+	Relaxed                        bool
 }
 
 // Stack holds the open services. Blobs is the storage backend under CAS, exposed for
@@ -89,14 +92,15 @@ func Open(o Options) (*Stack, error) {
 		return nil, err
 	}
 	snapshots, err := artifacts.New(content, artifacts.Options{
-		Root:            filepath.Join(o.Root, "catalog"),
-		IndexedMetadata: o.ArtifactMetadata,
-		MaxEntries:      o.MaxArtifactEntries,
-		MaxRecords:      o.MaxRecords,
-		MaxBytes:        o.MaxBytes,
-		Relaxed:         o.Relaxed,
-		TempDir:         staging,
-		Journal:         journal("catalog"),
+		Root:                   filepath.Join(o.Root, "catalog"),
+		IndexedMetadata:        o.ArtifactMetadata,
+		MaxEntries:             o.MaxArtifactEntries,
+		MaxMaterializedEntries: o.MaxMaterializedArtifactEntries,
+		MaxRecords:             o.MaxRecords,
+		MaxBytes:               o.MaxBytes,
+		Relaxed:                o.Relaxed,
+		TempDir:                staging,
+		Journal:                journal("catalog"),
 	})
 	if err != nil {
 		return nil, err
