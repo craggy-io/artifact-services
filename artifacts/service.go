@@ -27,7 +27,7 @@ import (
 
 const (
 	defaultMaxEntries      = int64(100_000_000)
-	defaultMaxMaterialized = 100_000
+	defaultMaxMaterialized = 1_000_000
 	defaultMaxManifest     = int64(canon.MaxBytes)
 	defaultMaxLinkDepth    = 16
 	blockCacheSize         = 8

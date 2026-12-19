@@ -58,7 +58,7 @@ and names over 4096 bytes are rejected. Metadata is limited to 256 keys (each at
 
 `Options` sets the other limits: `MaxEntries` per manifest (default 100,000,000),
 `MaxMaterializedEntries` for `Get`, the one call that holds a whole entry list (default
-100,000; ListFiles and OpenFile are unaffected), `MaxManifestBytes` for the root object
+1,000,000; ListFiles and OpenFile are unaffected), `MaxManifestBytes` for the root object
 (at most 8 MiB), `MaxLinkDepth` (default 16), and `MaxRecords` and `MaxBytes` for the journal.
 
 Build large trees with `NewBuilder`: `Add` entries in any order, then `Publish`. It sorts
